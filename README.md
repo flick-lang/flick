@@ -118,8 +118,8 @@ flick examples/factorial.fl
 By default, `flick` produces an executable. You can pass `--emit` with `obj`, `asm`, `llvm-ir` or `llvm-bc` to produce
 an object file, assembly, LLVM IR or LLVM bitcode instead, and `-o` to choose where the output goes.
 
-You can pass `-O` with `0`, `1`, `2`, `3`, `s` or `z` (e.g. `-O2`) to choose how hard the compiler optimizes, from not
-at all with `-O0` to the most with `-O3`. `-Os` and `-Oz` favour smaller code. The default is `-O1`.
+You can pass `-O` with `0`, `1`, `2` or `3` (e.g. `-O2`) to choose how hard the compiler optimizes, from not
+at all with `-O0` to the most with `-O3`. The default is `-O1`.
 
 You can also pass `--static` to link an executable with no runtime dependencies, which runs on any Linux machine with
 the same CPU architecture. _(Note: macOS does not support static executables.)_

@@ -6,7 +6,6 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Once;
 
-use llvm_sys::LLVMAttributeFunctionIndex;
 use llvm_sys::LLVMLinkage::{LLVMExternalLinkage, LLVMInternalLinkage};
 use llvm_sys::bit_writer::LLVMWriteBitcodeToFile;
 use llvm_sys::core::*;
@@ -104,67 +103,54 @@ pub enum OptLevel {
     O1,
     O2,
     O3,
-    /// Like [OptLevel::O2], but favouring smaller code
-    Os,
-    /// Like [OptLevel::Os], but favouring smaller code even more
-    Oz,
 }
 
-/// What a level means to LLVM.
-struct OptSettings {
-    /// The level's name, as in `-O<name>`
-    name: &'static str,
-    /// The pass pipeline [Compiler::optimize] runs
-    pipeline: &'static CStr,
-    /// Attributes [Compiler::optimize] adds to every defined function first
-    function_attributes: &'static [&'static CStr],
-    /// How hard instruction selection and the other codegen passes optimize
-    codegen: LLVMCodeGenOptLevel,
-}
-
+/// Both methods follow clang.
 impl OptLevel {
-    const ALL: [OptLevel; 6] = [Self::O0, Self::O1, Self::O2, Self::O3, Self::Os, Self::Oz];
+    /// The pass pipeline [Compiler::optimize] runs
+    fn pipeline(self) -> &'static CStr {
+        match self {
+            Self::O0 => c"default<O0>",
+            Self::O1 => c"default<O1>",
+            Self::O2 => c"default<O2>",
+            Self::O3 => c"default<O3>",
+        }
+    }
 
-    /// These follow clang. LLVM no longer has `default<Os>` or `default<Oz>` pipelines, so like
-    /// clang, `s` and `z` run `default<O2>` on functions marked `optsize` (and `minsize` for `z`).
-    fn settings(self) -> OptSettings {
-        let (name, pipeline, function_attributes, codegen): (_, _, &[_], _) = match self {
-            Self::O0 => ("0", c"default<O0>", &[], LLVMCodeGenLevelNone),
-            Self::O1 => ("1", c"default<O1>", &[], LLVMCodeGenLevelLess),
-            Self::O2 => ("2", c"default<O2>", &[], LLVMCodeGenLevelDefault),
-            Self::O3 => ("3", c"default<O3>", &[], LLVMCodeGenLevelAggressive),
-            Self::Os => ("s", c"default<O2>", &[c"optsize"], LLVMCodeGenLevelDefault),
-            Self::Oz => (
-                "z",
-                c"default<O2>",
-                &[c"optsize", c"minsize"],
-                LLVMCodeGenLevelDefault,
-            ),
-        };
-        OptSettings {
-            name,
-            pipeline,
-            function_attributes,
-            codegen,
+    /// How hard instruction selection and the other codegen passes optimize
+    fn codegen_level(self) -> LLVMCodeGenOptLevel {
+        match self {
+            Self::O0 => LLVMCodeGenLevelNone,
+            Self::O1 => LLVMCodeGenLevelLess,
+            Self::O2 => LLVMCodeGenLevelDefault,
+            Self::O3 => LLVMCodeGenLevelAggressive,
         }
     }
 }
 
-/// Parses a level's name: `0`, `1`, `2`, `3`, `s` or `z`.
+/// Parses a level's name, as in `-O<name>`: `0`, `1`, `2` or `3`.
 impl FromStr for OptLevel {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|level| level.settings().name == name)
-            .ok_or_else(|| format!("expected 0, 1, 2, 3, s or z, not '{name}'"))
+        match name {
+            "0" => Ok(Self::O0),
+            "1" => Ok(Self::O1),
+            "2" => Ok(Self::O2),
+            "3" => Ok(Self::O3),
+            _ => Err(format!("expected 0, 1, 2 or 3, not '{name}'")),
+        }
     }
 }
 
 impl fmt::Display for OptLevel {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(self.settings().name)
+        f.write_str(match self {
+            Self::O0 => "0",
+            Self::O1 => "1",
+            Self::O2 => "2",
+            Self::O3 => "3",
+        })
     }
 }
 
@@ -243,7 +229,7 @@ impl Compiler {
                 triple.as_ptr(),
                 cpu,
                 features,
-                opt_level.settings().codegen,
+                opt_level.codegen_level(),
                 LLVMRelocPIC,
                 LLVMCodeModelDefault,
             );
@@ -296,24 +282,9 @@ impl Compiler {
     ///
     /// [a]: Compiler::compile
     pub fn optimize(&mut self) {
-        let settings = self.opt_level.settings();
-        // SAFETY: See the invariants on [Compiler]; the attribute names and pass string are valid
-        // C strings, and the functions come from this module.
+        // SAFETY: See the invariants on [Compiler]; the pass string is a valid C string.
         unsafe {
-            let mut function = LLVMGetFirstFunction(self.module);
-            while !function.is_null() {
-                if LLVMIsDeclaration(function) == 0 {
-                    for name in settings.function_attributes {
-                        let len = name.to_bytes().len();
-                        let kind = LLVMGetEnumAttributeKindForName(name.as_ptr(), len);
-                        let attribute = LLVMCreateEnumAttribute(self.context, kind, 0);
-                        LLVMAddAttributeAtIndex(function, LLVMAttributeFunctionIndex, attribute);
-                    }
-                }
-                function = LLVMGetNextFunction(function);
-            }
-
-            let passes = settings.pipeline.as_ptr();
+            let passes = self.opt_level.pipeline().as_ptr();
             let error = LLVMRunPasses(self.module, passes, self.target_machine, self.pass_builder);
             if !error.is_null() {
                 // Consumes the error; the message must be freed with LLVMDisposeErrorMessage
@@ -1138,35 +1109,20 @@ mod tests {
     #[test]
     fn only_level_0_keeps_variables_on_the_stack() {
         assert!(optimized_ir(OptLevel::O0).contains("alloca"));
-        for level in [
-            OptLevel::O1,
-            OptLevel::O2,
-            OptLevel::O3,
-            OptLevel::Os,
-            OptLevel::Oz,
-        ] {
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
             let ir = optimized_ir(level);
             assert!(!ir.contains("alloca"), "-O{level} kept an alloca:\n{ir}");
         }
     }
 
     #[test]
-    fn size_levels_mark_functions_for_size() {
-        let o2 = optimized_ir(OptLevel::O2);
-        assert!(!o2.contains("optsize") && !o2.contains("minsize"), "{o2}");
-        let os = optimized_ir(OptLevel::Os);
-        assert!(os.contains("optsize") && !os.contains("minsize"), "{os}");
-        let oz = optimized_ir(OptLevel::Oz);
-        assert!(oz.contains("optsize") && oz.contains("minsize"), "{oz}");
-    }
-
-    #[test]
     fn parses_level_names() {
         assert_eq!("0".parse(), Ok(OptLevel::O0));
         assert_eq!("3".parse(), Ok(OptLevel::O3));
-        assert_eq!("s".parse(), Ok(OptLevel::Os));
-        assert_eq!("z".parse(), Ok(OptLevel::Oz));
-        for bad in ["", "4", "O2", "fast"] {
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            assert_eq!(level.to_string().parse(), Ok(level));
+        }
+        for bad in ["", "4", "s", "z", "O2", "fast"] {
             assert!(bad.parse::<OptLevel>().is_err(), "accepted '{bad}'");
         }
         assert_eq!(OptLevel::default().to_string(), "1");

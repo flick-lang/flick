@@ -20,7 +20,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Emit::Link)]
     emit: Emit,
 
-    /// Optimization level: 0, 1, 2, 3, s (optimize for size) or z (optimize harder for size)
+    /// Optimization level: 0, 1, 2 or 3
     #[arg(short = 'O', long, value_name = "LEVEL", default_value_t)]
     opt_level: OptLevel,
 
