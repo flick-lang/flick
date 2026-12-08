@@ -1099,11 +1099,14 @@ mod tests {
         let mut compiler = Compiler::new(level);
         compiler.compile(&program(vec![], body));
         compiler.optimize();
+        ir_string(&compiler)
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("main.ll");
-        compiler.ir_to_file(&path);
-        std::fs::read_to_string(path).unwrap()
+    /// The LLVM IR generated so far, as text
+    fn ir_string(compiler: &Compiler) -> String {
+        // SAFETY: See the invariants on [Compiler]; LLVM allocates the string for us to free with
+        // LLVMDisposeMessage.
+        unsafe { take_message(LLVMPrintModuleToString(compiler.module)) }
     }
 
     #[test]
