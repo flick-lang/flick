@@ -1,7 +1,9 @@
 use llvm_sys::analysis::LLVMVerifierFailureAction::LLVMPrintMessageAction;
 use llvm_sys::analysis::LLVMVerifyFunction;
 use std::ffi::{CStr, CString, c_char, c_uint};
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Once;
 
 use llvm_sys::LLVMLinkage::{LLVMExternalLinkage, LLVMInternalLinkage};
@@ -14,7 +16,10 @@ use llvm_sys::target::{
     LLVMSetModuleDataLayout,
 };
 use llvm_sys::target_machine::LLVMCodeGenFileType::{self, LLVMAssemblyFile, LLVMObjectFile};
-use llvm_sys::target_machine::LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault;
+use llvm_sys::target_machine::LLVMCodeGenOptLevel::{
+    self, LLVMCodeGenLevelAggressive, LLVMCodeGenLevelDefault, LLVMCodeGenLevelLess,
+    LLVMCodeGenLevelNone,
+};
 use llvm_sys::target_machine::LLVMCodeModel::LLVMCodeModelDefault;
 use llvm_sys::target_machine::LLVMRelocMode::LLVMRelocPIC;
 use llvm_sys::target_machine::{
@@ -90,13 +95,72 @@ fn assert_value_type(t: &Type) {
     }
 }
 
+/// How hard [Compiler] optimizes, named after clang's `-O` levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptLevel {
+    O0,
+    #[default]
+    O1,
+    O2,
+    O3,
+}
+
+/// Both methods follow clang.
+impl OptLevel {
+    /// The pass pipeline [Compiler::optimize] runs
+    fn pipeline(self) -> &'static CStr {
+        match self {
+            Self::O0 => c"default<O0>",
+            Self::O1 => c"default<O1>",
+            Self::O2 => c"default<O2>",
+            Self::O3 => c"default<O3>",
+        }
+    }
+
+    /// How hard instruction selection and the other codegen passes optimize
+    fn codegen_level(self) -> LLVMCodeGenOptLevel {
+        match self {
+            Self::O0 => LLVMCodeGenLevelNone,
+            Self::O1 => LLVMCodeGenLevelLess,
+            Self::O2 => LLVMCodeGenLevelDefault,
+            Self::O3 => LLVMCodeGenLevelAggressive,
+        }
+    }
+}
+
+/// Parses a level's name, as in `-O<name>`: `0`, `1`, `2` or `3`.
+impl FromStr for OptLevel {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "0" => Ok(Self::O0),
+            "1" => Ok(Self::O1),
+            "2" => Ok(Self::O2),
+            "3" => Ok(Self::O3),
+            _ => Err(format!("expected 0, 1, 2 or 3, not '{name}'")),
+        }
+    }
+}
+
+impl fmt::Display for OptLevel {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::O0 => "0",
+            Self::O1 => "1",
+            Self::O2 => "2",
+            Self::O3 => "3",
+        })
+    }
+}
+
 /// A struct that takes an [abstract syntax tree][a] and converts it into LLVM code.
 ///
 /// # Example usage
 ///
 /// ```
-/// # use flick::{typed_ast, Compiler};
-/// let mut compiler = Compiler::new();
+/// # use flick::{typed_ast, Compiler, OptLevel};
+/// let mut compiler = Compiler::new(OptLevel::O2);
 /// let syntax_tree = typed_ast::TypedProgram {
 ///     // generated during parsing
 ///     # global_statements: vec![]
@@ -127,11 +191,12 @@ pub struct Compiler {
     target_machine: LLVMTargetMachineRef,
     scope_manager: ScopeManager<LLVMValueRef>,
     pass_builder: LLVMPassBuilderOptionsRef,
+    opt_level: OptLevel,
 }
 
 impl Compiler {
-    /// Creates a new instance, setting up relevant llvm-sys boilerplate.
-    pub fn new() -> Self {
+    /// Creates a new instance that optimizes at `opt_level`, setting up relevant llvm-sys boilerplate.
+    pub fn new(opt_level: OptLevel) -> Self {
         // SAFETY: Only creates and configures fresh LLVM objects, which this struct then owns.
         unsafe {
             let context = LLVMContextCreate();
@@ -164,7 +229,7 @@ impl Compiler {
                 triple.as_ptr(),
                 cpu,
                 features,
-                LLVMCodeGenLevelDefault,
+                opt_level.codegen_level(),
                 LLVMRelocPIC,
                 LLVMCodeModelDefault,
             );
@@ -183,6 +248,7 @@ impl Compiler {
                 target_machine,
                 scope_manager,
                 pass_builder,
+                opt_level,
             }
         }
     }
@@ -211,13 +277,14 @@ impl Compiler {
         unsafe { LLVMDumpModule(self.module) }
     }
 
-    /// This function optimizes the LLVM IR generated so far (via methods like [compile][a]).
+    /// This function optimizes the LLVM IR generated so far (via methods like [compile][a]) at the
+    /// level given to [Compiler::new].
     ///
     /// [a]: Compiler::compile
     pub fn optimize(&mut self) {
         // SAFETY: See the invariants on [Compiler]; the pass string is a valid C string.
         unsafe {
-            let passes = c"default<O1>".as_ptr();
+            let passes = self.opt_level.pipeline().as_ptr();
             let error = LLVMRunPasses(self.module, passes, self.target_machine, self.pass_builder);
             if !error.is_null() {
                 // Consumes the error; the message must be freed with LLVMDisposeErrorMessage
@@ -949,13 +1016,10 @@ impl Drop for Compiler {
     }
 }
 
-/// As suggested by Clippy's [new_without_default][a], since [Compiler::new()] doesn't
-/// take any arguments, Compiler should implement Default.
-///
-/// [a]: https://rust-lang.github.io/rust-clippy/master/index.html#/new_without_default
+/// A compiler that optimizes at [OptLevel::default()].
 impl Default for Compiler {
     fn default() -> Self {
-        Compiler::new()
+        Compiler::new(OptLevel::default())
     }
 }
 
@@ -1022,9 +1086,54 @@ mod tests {
         TypedStatement::Return(Some(literal("0", uint(8))))
     }
 
+    /// `pub fn main() u8 { u8 x = 0; ret x }` as LLVM IR, optimized at `level`
+    fn optimized_ir(level: OptLevel) -> String {
+        let x = TypedExpr::Identifier(TypedIdentifier {
+            name: "x".to_string(),
+            id_type: Type::Int(uint(8)),
+        });
+        let body = vec![
+            declare("x", Type::Int(uint(8)), literal("0", uint(8))),
+            TypedStatement::Return(Some(x)),
+        ];
+        let mut compiler = Compiler::new(level);
+        compiler.compile(&program(vec![], body));
+        compiler.optimize();
+        ir_string(&compiler)
+    }
+
+    /// The LLVM IR generated so far, as text
+    fn ir_string(compiler: &Compiler) -> String {
+        // SAFETY: See the invariants on [Compiler]; LLVM allocates the string for us to free with
+        // LLVMDisposeMessage.
+        unsafe { take_message(LLVMPrintModuleToString(compiler.module)) }
+    }
+
+    #[test]
+    fn only_level_0_keeps_variables_on_the_stack() {
+        assert!(optimized_ir(OptLevel::O0).contains("alloca"));
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let ir = optimized_ir(level);
+            assert!(!ir.contains("alloca"), "-O{level} kept an alloca:\n{ir}");
+        }
+    }
+
+    #[test]
+    fn parses_level_names() {
+        assert_eq!("0".parse(), Ok(OptLevel::O0));
+        assert_eq!("3".parse(), Ok(OptLevel::O3));
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            assert_eq!(level.to_string().parse(), Ok(level));
+        }
+        for bad in ["", "4", "s", "z", "O2", "fast"] {
+            assert!(bad.parse::<OptLevel>().is_err(), "accepted '{bad}'");
+        }
+        assert_eq!(OptLevel::default().to_string(), "1");
+    }
+
     #[test]
     fn no_current_function_before_building_one() {
-        let compiler = Compiler::new();
+        let compiler = Compiler::default();
         assert_eq!(compiler.get_cur_function(), None);
     }
 
@@ -1035,7 +1144,7 @@ mod tests {
             declare("x", Type::Int(uint(0)), literal("0", uint(0))),
             ret_zero(),
         ];
-        Compiler::new().compile(&program(vec![], body));
+        Compiler::default().compile(&program(vec![], body));
     }
 
     #[test]
@@ -1046,21 +1155,21 @@ mod tests {
             declare("x", Type::Int(uint(width)), literal("0", uint(width))),
             ret_zero(),
         ];
-        Compiler::new().compile(&program(vec![], body));
+        Compiler::default().compile(&program(vec![], body));
     }
 
     #[test]
     #[should_panic(expected = "'void' can't be the type of a value")]
     fn rejects_void_variables() {
         let body = vec![declare("x", Type::Void, literal("0", uint(8))), ret_zero()];
-        Compiler::new().compile(&program(vec![], body));
+        Compiler::default().compile(&program(vec![], body));
     }
 
     #[test]
     #[should_panic(expected = "'void' can't be the type of a value")]
     fn rejects_void_parameters() {
         let externs = vec![proto("takes_void", &[Type::Void], Type::Void)];
-        Compiler::new().compile(&program(externs, vec![ret_zero()]));
+        Compiler::default().compile(&program(externs, vec![ret_zero()]));
     }
 
     #[test]
@@ -1074,7 +1183,7 @@ mod tests {
             declare("x", Type::Int(uint(8)), literal("0", uint(8))),
             TypedStatement::Return(Some(void_x)),
         ];
-        Compiler::new().compile(&program(vec![], body));
+        Compiler::default().compile(&program(vec![], body));
     }
 
     #[test]
@@ -1087,7 +1196,7 @@ mod tests {
             args: vec![],
         });
         let body = vec![declare("x", Type::Int(uint(8)), call), ret_zero()];
-        Compiler::new().compile(&program(vec![nothing], body));
+        Compiler::default().compile(&program(vec![nothing], body));
     }
 
     #[test]
@@ -1101,7 +1210,7 @@ mod tests {
             args: vec![literal("1", uint(16))],
         };
         let body = vec![TypedStatement::Call(call), ret_zero()];
-        Compiler::new().compile(&program(vec![takes_u8], body));
+        Compiler::default().compile(&program(vec![takes_u8], body));
     }
 
     #[test]
@@ -1114,7 +1223,7 @@ mod tests {
             result_type: Type::Int(uint(8)),
         });
         let body = vec![TypedStatement::Return(Some(sum))];
-        Compiler::new().compile(&program(vec![], body));
+        Compiler::default().compile(&program(vec![], body));
     }
 
     #[test]
@@ -1133,7 +1242,7 @@ mod tests {
             result_type: Type::Int(uint(8)),
         });
         let body = vec![TypedStatement::Return(Some(cast))];
-        Compiler::new().compile(&program(vec![], body));
+        Compiler::default().compile(&program(vec![], body));
     }
 
     #[test]
@@ -1141,7 +1250,7 @@ mod tests {
     fn the_verifier_rejects_other_invalid_programs() {
         // Returning a u16 from a function that returns u8 is invalid IR, but nothing undefined
         let body = vec![TypedStatement::Return(Some(literal("0", uint(16))))];
-        Compiler::new().compile(&program(vec![], body));
+        Compiler::default().compile(&program(vec![], body));
     }
 
     #[test]
@@ -1149,7 +1258,7 @@ mod tests {
     fn rejects_definitions_with_a_different_parameter_count() {
         // compile() always defines a function with the prototype it registered, so this can only
         // be reached directly
-        let mut compiler = Compiler::new();
+        let mut compiler = Compiler::default();
         compiler.compile_func_proto(&proto("f", &[Type::Int(uint(8))], Type::Void));
         let definition = TypedFuncDef {
             proto: proto("f", &[], Type::Void),
@@ -1161,7 +1270,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Cannot allocate a variable outside of a function")]
     fn rejects_allocating_outside_a_function() {
-        Compiler::new().create_alloca("x", &Type::Int(uint(8)));
+        Compiler::default().create_alloca("x", &Type::Int(uint(8)));
     }
 
     #[test]
@@ -1171,6 +1280,6 @@ mod tests {
             name: "x".to_string(),
             id_type: Type::Int(uint(8)),
         };
-        Compiler::new().compile_identifier(&id);
+        Compiler::default().compile_identifier(&id);
     }
 }
