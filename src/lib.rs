@@ -24,7 +24,7 @@ pub mod types;
 mod typing;
 
 // TODO (Max): Should we remove pub use and just make users use absolute path (I kinda like the idea of that if we somehow make the paths nicer)
-pub use compilation::compiler::Compiler;
+pub use compilation::compiler::{Compiler, OptLevel};
 pub use error::Result;
 pub use lexing::lexer::Lexer;
 pub use lexing::token;

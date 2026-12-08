@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser as ClapParser, ValueEnum};
 
-use flick::{Compiler, Lexer, Parser, Typer, error::FlickError};
+use flick::{Compiler, Lexer, OptLevel, Parser, Typer, error::FlickError};
 
 /// A command line interface using [clap]
 #[derive(ClapParser)]
@@ -19,6 +19,10 @@ struct Cli {
     /// What to produce
     #[arg(long, value_enum, default_value_t = Emit::Link)]
     emit: Emit,
+
+    /// Optimization level: 0, 1, 2, 3, s (optimize for size) or z (optimize harder for size)
+    #[arg(short = 'O', long, value_name = "LEVEL", default_value_t)]
+    opt_level: OptLevel,
 
     /// Output path (default: the source path with the extension for `--emit`, e.g. `test`, `test.o`, `test.s`, `test.ll` or `test.bc`)
     #[arg(short, long)]
@@ -114,7 +118,7 @@ fn main() -> Result<()> {
     let mut typer = Typer::new();
     let typed_program = typer.type_program(&program);
 
-    let mut compiler = Compiler::new();
+    let mut compiler = Compiler::new(cli.opt_level);
     compiler.compile(&typed_program);
     compiler.optimize();
 
