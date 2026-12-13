@@ -76,6 +76,9 @@ or, to try it without installing anything, run
 nix run github:flick-lang/flick -- examples/factorial.fl
 ```
 
+Our [Cachix cache](https://flick.cachix.org) has prebuilt binaries for x86_64 Linux and Apple Silicon macOS. Run
+`cachix use flick` before either command to download one instead of compiling Flick.
+
 ### With Homebrew
 
 Assuming Rust is installed, you can install the Flick compiler with
