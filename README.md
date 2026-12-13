@@ -1,9 +1,7 @@
 # The Flick Programming Language
 
 We wrote Flick to explore compiler design. Keep reading to learn how our compiler works, or
-try writing Flick code in our [sandbox](https://github.com/flick-lang/flick-sandbox).
-
-<!-- TODO: change the link above to be https://flick-lang.com -->
+try writing Flick code in our [sandbox](https://flick-lang.com).
 
 ## Table of Contents
 
